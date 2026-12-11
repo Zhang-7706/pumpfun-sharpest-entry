@@ -1,21 +1,21 @@
-// Pump.fun 6h Paper Sprint bot: pullback buyer with hard exits.
+// Pump.fun 6h Paper Sprint bot: buy the pullback, exit on rules.
 //
-// Reads the agent-fun/replay/v2 protocol on stdin (hello, batch, done) and
-// answers exactly one reply per batch on stdout. Node 22 erasable
-// TypeScript, standard library only, fully deterministic: every decision is
-// a pure function of the messages seen, so the replay's two executions
-// agree byte for byte. No clock, no environment, no randomness.
+// Speaks agent-fun/replay/v2 on stdin (hello, batch, done) and answers
+// exactly one reply per batch on stdout. Node 22 erasable TypeScript,
+// standard library only, fully deterministic: every decision is a pure
+// function of the messages seen, so two replays of the same feed agree
+// byte for byte. No clock, no environment, no randomness.
 //
-// The idea, in one sentence: wait for a new coin to prove it can run (its
-// price climbs at least 1.3x above creation), then buy the pullback once
-// it has given back at least 15% from its peak while still holding above
-// its creation price, and get out on a fixed take-profit, a fixed
-// stop-loss, or a fixed hold limit — because buying the dip after a proven
-// run-up costs less than chasing the top, and a dead position parked in a
-// slot costs more than a small loss.
+// The play, in one sentence: let a new coin prove it can run (its price
+// climbs at least 1.3x above creation), then buy the dip once it has
+// given back at least 15% from its peak while still holding above its
+// creation price, and leave on a fixed take-profit, a fixed stop-loss,
+// or a fixed hold limit — buying the dip after a proven run-up costs
+// less than chasing the top, and a dead position parked in slots costs
+// more than a small loss.
 //
 // Rules it keeps:
-//   - A buy spends at most 0.08 SOL, at most 1% of the mint's real SOL
+//   - One buy spends at most 0.08 SOL, at most 1% of the mint's real SOL
 //     reserve (the harness cap), and at least 0.01 SOL so the round trip
 //     counts toward the 20-mint guardrail. One buy per mint, ever.
 //   - A coin becomes buyable only after at least 4 trades, a peak price
@@ -33,17 +33,17 @@
 //     stdout carries replies and nothing else.
 import { createInterface } from "node:readline";
 
-const LAMPORTS_PER_SOL = 1_000_000_000n;
-const STAKE_LAMPORTS = (LAMPORTS_PER_SOL * 8n) / 100n; // 0.08 SOL per coin
-const MIN_BUY_LAMPORTS = LAMPORTS_PER_SOL / 100n; // 0.01 SOL: a round trip counts
-const MIN_REAL_QUOTE_LAMPORTS = (LAMPORTS_PER_SOL * 15n) / 100n; // 0.15 SOL of real reserves
+const SOL = 1_000_000_000n;
+const STAKE = (SOL * 8n) / 100n; // 0.08 SOL per coin
+const MIN_BUY = SOL / 100n; // 0.01 SOL: a round trip counts
+const MIN_REAL = (SOL * 15n) / 100n; // 0.15 SOL of real reserves
 const MIN_TRADES = 4;
-const BUY_SLIPPAGE_BPS = 1000;
-const SELL_SLIPPAGE_BPS = 1000;
-const MAX_HOLD_SLOTS = 2500;
+const BUY_SLIPPAGE = 1000;
+const SELL_SLIPPAGE = 1000;
+const MAX_HOLD = 2500;
 // Run-up proof: peak price at least 13/10 of the creation price.
-const PEAK_NUM = 13n;
-const PEAK_DEN = 10n;
+const RUNUP_NUM = 13n;
+const RUNUP_DEN = 10n;
 // Pullback: current price at most 17/20 of the peak price.
 const DIP_NUM = 17n;
 const DIP_DEN = 20n;
@@ -51,15 +51,15 @@ const DIP_DEN = 20n;
 const ALIVE_NUM = 21n;
 const ALIVE_DEN = 20n;
 // Take profit: price at least 5/4 of the entry price.
-const TP_NUM = 5n;
-const TP_DEN = 4n;
+const TAKE_NUM = 5n;
+const TAKE_DEN = 4n;
 // Stop loss: price at most 17/20 of the entry price.
-const SL_NUM = 17n;
-const SL_DEN = 20n;
+const STOP_NUM = 17n;
+const STOP_DEN = 20n;
 
-const PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const MINT_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
-interface Curve {
+interface MintState {
   mint: string;
   createdSlot: number | null;
   firstQ: bigint;
@@ -77,34 +77,34 @@ interface Curve {
   buySlot: number;
 }
 
-interface Holding {
+interface Position {
   tokens: bigint;
   cost: bigint;
 }
 
-interface Pending {
+interface PendingOrder {
   side: "buy" | "sell";
   mint: string;
   amount: bigint;
 }
 
-const curves = new Map<string, Curve>();
-const positions = new Map<string, Holding>();
-const pending = new Map<string, Pending>();
-const selling = new Set<string>();
+const states = new Map<string, MintState>();
+const holdings = new Map<string, Position>();
+const inflight = new Map<string, PendingOrder>();
+const exiting = new Set<string>();
 let cash = 0n;
-let txFee = 0n;
+let feePerTx = 0n;
 let maxOpen = 5;
-let maxOrdersPerBatch = 16;
+let maxOrders = 16;
 let maxOrderBps = 100;
-let nextId = 1;
+let nextOrder = 1;
 
-function clientId(): string {
-  return `o${nextId++}`;
+function nextClientId(): string {
+  return `o${nextOrder++}`;
 }
 
-/** priceA >= priceB * num / den, with prices as (quote, token) reserve pairs. */
-function priceAtLeast(
+/** priceA >= priceB * num / den, prices as (quote, token) reserve pairs. */
+function atLeastRatio(
   qA: bigint,
   tA: bigint,
   qB: bigint,
@@ -117,7 +117,7 @@ function priceAtLeast(
 }
 
 /** priceA <= priceB * num / den. */
-function priceAtMost(
+function atMostRatio(
   qA: bigint,
   tA: bigint,
   qB: bigint,
@@ -130,26 +130,31 @@ function priceAtMost(
 }
 
 /** Why a held position should be sold now, or null to keep holding it. */
-function exitReason(c: Curve, slot: number): "take-profit" | "stop-loss" | "stale" | null {
-  if (priceAtLeast(c.vQ, c.vT, c.entryQ, c.entryT, TP_NUM, TP_DEN)) return "take-profit";
-  if (priceAtMost(c.vQ, c.vT, c.entryQ, c.entryT, SL_NUM, SL_DEN)) return "stop-loss";
-  if (slot - c.buySlot > MAX_HOLD_SLOTS) return "stale";
+function exitKind(
+  s: MintState,
+  slot: number,
+): "take-profit" | "stop-loss" | "stale" | null {
+  if (atLeastRatio(s.vQ, s.vT, s.entryQ, s.entryT, TAKE_NUM, TAKE_DEN))
+    return "take-profit";
+  if (atMostRatio(s.vQ, s.vT, s.entryQ, s.entryT, STOP_NUM, STOP_DEN))
+    return "stop-loss";
+  if (slot - s.buySlot > MAX_HOLD) return "stale";
   return null;
 }
 
 /** Record the current price as the peak when it beats the peak so far. */
-function notePrice(c: Curve): void {
-  if (c.vT <= 0n || c.vQ <= 0n) return;
-  if (c.peakT === 0n || c.vQ * c.peakT > c.peakQ * c.vT) {
-    c.peakQ = c.vQ;
-    c.peakT = c.vT;
+function trackPeak(s: MintState): void {
+  if (s.vT <= 0n || s.vQ <= 0n) return;
+  if (s.peakT === 0n || s.vQ * s.peakT > s.peakQ * s.vT) {
+    s.peakQ = s.vQ;
+    s.peakT = s.vT;
   }
 }
 
-function getCurve(mint: string): Curve {
-  let c = curves.get(mint);
-  if (c === undefined) {
-    c = {
+function stateFor(mint: string): MintState {
+  let s = states.get(mint);
+  if (s === undefined) {
+    s = {
       mint,
       createdSlot: null,
       firstQ: 0n,
@@ -166,27 +171,27 @@ function getCurve(mint: string): Curve {
       entryT: 0n,
       buySlot: 0,
     };
-    curves.set(mint, c);
+    states.set(mint, s);
   }
-  return c;
+  return s;
 }
 
-function committedCount(): number {
-  const mints = new Set<string>(positions.keys());
-  for (const p of pending.values()) if (p.side === "buy") mints.add(p.mint);
+function committedMints(): number {
+  const mints = new Set<string>(holdings.keys());
+  for (const p of inflight.values()) if (p.side === "buy") mints.add(p.mint);
   return mints.size;
 }
 
-function freeCash(): bigint {
+function spendable(): bigint {
   let free = cash;
-  for (const p of pending.values()) {
-    free -= txFee;
+  for (const p of inflight.values()) {
+    free -= feePerTx;
     if (p.side === "buy") free -= p.amount;
   }
   return free;
 }
 
-interface OrderOut {
+interface OutOrder {
   side: "buy" | "sell";
   client_id: string;
   mint: string;
@@ -195,125 +200,150 @@ interface OrderOut {
   max_slippage_bps: number;
 }
 
-function onBatch(batch: any): OrderOut[] {
-  const slot: number = batch.slot;
-  // Fills first: pending orders resolve, sells clear.
+/** Pending orders resolve; a filled sell frees its mint from the exit set. */
+function applyFills(batch: any): void {
   for (const f of batch.fills ?? []) {
-    const p = pending.get(f.client_id);
+    const p = inflight.get(f.client_id);
     if (p !== undefined) {
-      pending.delete(f.client_id);
-      if (p.side === "sell") selling.delete(p.mint);
+      inflight.delete(f.client_id);
+      if (p.side === "sell") exiting.delete(p.mint);
     }
   }
-  // Account: cash and positions as of this batch.
+}
+
+/** Cash and positions as of this batch. */
+function applyAccount(batch: any): void {
   cash = BigInt(batch.account.cash_lamports);
-  positions.clear();
+  holdings.clear();
   for (const pos of batch.account.positions ?? []) {
     const tokens = BigInt(pos.token_amount);
     if (tokens > 0n) {
-      positions.set(pos.mint, {
+      holdings.set(pos.mint, {
         tokens,
         cost: BigInt(pos.cost_lamports),
       });
     }
   }
-  // Marks: latest reserves for held or pending mints.
+}
+
+/** Latest reserves for held or pending mints. */
+function applyMarks(batch: any): void {
   for (const m of batch.marks ?? []) {
-    const c = curves.get(m.mint);
-    if (c === undefined) continue;
-    c.vT = BigInt(m.virtual_token_reserves);
-    c.vQ = BigInt(m.virtual_quote_reserves);
-    c.realQ = BigInt(m.real_quote_reserves);
-    notePrice(c);
+    const s = states.get(m.mint);
+    if (s === undefined) continue;
+    s.vT = BigInt(m.virtual_token_reserves);
+    s.vQ = BigInt(m.virtual_quote_reserves);
+    s.realQ = BigInt(m.real_quote_reserves);
+    trackPeak(s);
   }
-  // Events, in chain order.
+}
+
+/** Creates, trades and completions, in chain order. */
+function applyEvents(batch: any): void {
   for (const e of batch.events ?? []) {
     if (e.event === "CreateEvent") {
-      const c = getCurve(e.mint);
-      c.createdSlot = e.slot;
-      c.vT = BigInt(e.virtual_token_reserves);
-      c.vQ = BigInt(e.virtual_sol_reserves);
-      c.firstQ = c.vQ;
-      c.firstT = c.vT;
-      c.peakQ = c.vQ;
-      c.peakT = c.vT;
-      c.realQ = 0n;
+      const s = stateFor(e.mint);
+      s.createdSlot = e.slot;
+      s.vT = BigInt(e.virtual_token_reserves);
+      s.vQ = BigInt(e.virtual_sol_reserves);
+      s.firstQ = s.vQ;
+      s.firstT = s.vT;
+      s.peakQ = s.vQ;
+      s.peakT = s.vT;
+      s.realQ = 0n;
     } else if (e.event === "TradeEvent") {
-      const c = getCurve(e.mint);
-      c.vT = BigInt(e.virtual_token_reserves);
-      c.vQ = BigInt(e.virtual_quote_reserves);
-      c.realQ = BigInt(e.real_quote_reserves);
-      c.trades += 1;
-      if (c.firstT === 0n) {
-        c.firstQ = c.vQ;
-        c.firstT = c.vT;
-        c.peakQ = c.vQ;
-        c.peakT = c.vT;
+      const s = stateFor(e.mint);
+      s.vT = BigInt(e.virtual_token_reserves);
+      s.vQ = BigInt(e.virtual_quote_reserves);
+      s.realQ = BigInt(e.real_quote_reserves);
+      s.trades += 1;
+      if (s.firstT === 0n) {
+        s.firstQ = s.vQ;
+        s.firstT = s.vT;
+        s.peakQ = s.vQ;
+        s.peakT = s.vT;
       }
-      notePrice(c);
+      trackPeak(s);
     } else if (e.event === "CompleteEvent") {
-      const c = getCurve(e.mint);
-      c.complete = true;
-      selling.delete(e.mint);
+      const s = stateFor(e.mint);
+      s.complete = true;
+      exiting.delete(e.mint);
     }
   }
+}
 
-  const orders: OrderOut[] = [];
-  let free = freeCash();
-  let slots = maxOpen - committedCount();
+/** Every undecided mint, checked fresh each batch. */
+function canBuy(s: MintState): boolean {
+  if (s.complete || s.decided) return false;
+  if (s.firstT === 0n || s.peakT === 0n) return false;
+  if (s.trades < MIN_TRADES) return false;
+  if (s.realQ < MIN_REAL) return false;
+  // Proved it can run: peak at least 1.3x creation.
+  if (!atLeastRatio(s.peakQ, s.peakT, s.firstQ, s.firstT, RUNUP_NUM, RUNUP_DEN))
+    return false;
+  // Pulled back: now at most 0.85x of the peak.
+  if (!atMostRatio(s.vQ, s.vT, s.peakQ, s.peakT, DIP_NUM, DIP_DEN)) return false;
+  // Still alive: now at least 1.05x creation.
+  if (!atLeastRatio(s.vQ, s.vT, s.firstQ, s.firstT, ALIVE_NUM, ALIVE_DEN))
+    return false;
+  return true;
+}
+
+function decide(batch: any): OutOrder[] {
+  const slot: number = batch.slot;
+  // Fills first, then account, marks and events.
+  applyFills(batch);
+  applyAccount(batch);
+  applyMarks(batch);
+  applyEvents(batch);
+
+  const orders: OutOrder[] = [];
+  let free = spendable();
+  let slots = maxOpen - committedMints();
 
   // Exits first: free a slot before deciding new buys.
-  for (const [mint, h] of positions) {
-    if (selling.has(mint)) continue;
-    const c = curves.get(mint);
-    if (c === undefined || c.entryT === 0n) continue;
-    if (exitReason(c, slot) === null) continue;
-    if (orders.length >= maxOrdersPerBatch) break;
-    const id = clientId();
+  for (const [mint, h] of holdings) {
+    if (exiting.has(mint)) continue;
+    const s = states.get(mint);
+    if (s === undefined || s.entryT === 0n) continue;
+    if (exitKind(s, slot) === null) continue;
+    if (orders.length >= maxOrders) break;
+    const id = nextClientId();
     orders.push({
       side: "sell",
       client_id: id,
       mint,
       token_amount: h.tokens.toString(),
-      max_slippage_bps: SELL_SLIPPAGE_BPS,
+      max_slippage_bps: SELL_SLIPPAGE,
     });
-    selling.add(mint);
-    pending.set(id, { side: "sell", mint, amount: h.tokens });
-    free -= txFee;
+    exiting.add(mint);
+    inflight.set(id, { side: "sell", mint, amount: h.tokens });
+    free -= feePerTx;
   }
 
   // Entries: every undecided mint, in creation order (Map insertion order),
   // checked fresh each batch so a pullback that forms after creation is seen.
-  for (const c of curves.values()) {
-    if (orders.length >= maxOrdersPerBatch) break;
-    if (c.complete || c.decided) continue;
-    if (c.firstT === 0n || c.peakT === 0n) continue;
-    if (c.trades < MIN_TRADES) continue;
-    if (c.realQ < MIN_REAL_QUOTE_LAMPORTS) continue;
-    // Proved it can run: peak at least 1.3x creation.
-    if (!priceAtLeast(c.peakQ, c.peakT, c.firstQ, c.firstT, PEAK_NUM, PEAK_DEN)) continue;
-    // Pulled back: now at most 0.85x of the peak.
-    if (!priceAtMost(c.vQ, c.vT, c.peakQ, c.peakT, DIP_NUM, DIP_DEN)) continue;
-    // Still alive: now at least 1.05x creation.
-    if (!priceAtLeast(c.vQ, c.vT, c.firstQ, c.firstT, ALIVE_NUM, ALIVE_DEN)) continue;
-    const cap = (c.realQ * BigInt(maxOrderBps)) / 10000n;
-    if (cap < MIN_BUY_LAMPORTS) continue;
-    const amount = cap < STAKE_LAMPORTS ? cap : STAKE_LAMPORTS;
-    if (slots <= 0 || free < amount + txFee) continue;
-    c.decided = true;
-    const id = clientId();
+  for (const s of states.values()) {
+    if (orders.length >= maxOrders) break;
+    if (!canBuy(s)) continue;
+    const cap = (s.realQ * BigInt(maxOrderBps)) / 10000n;
+    if (cap < MIN_BUY) continue;
+    const amount = cap < STAKE ? cap : STAKE;
+    if (slots <= 0 || free < amount + feePerTx) continue;
+    s.decided = true;
+    const id = nextClientId();
     orders.push({
       side: "buy",
       client_id: id,
-      mint: c.mint,
+      mint: s.mint,
       quote_lamports: amount.toString(),
-      max_slippage_bps: BUY_SLIPPAGE_BPS,
+      max_slippage_bps: BUY_SLIPPAGE,
     });
-    pending.set(id, { side: "buy", mint: c.mint, amount });
-    c.entryQ = c.vQ;
-    c.entryT = c.vT;
-    c.buySlot = slot;
-    free -= amount + txFee;
+    inflight.set(id, { side: "buy", mint: s.mint, amount });
+    s.entryQ = s.vQ;
+    s.entryT = s.vT;
+    s.buySlot = slot;
+    free -= amount + feePerTx;
     slots -= 1;
   }
   return orders;
@@ -337,15 +367,15 @@ async function main(): Promise<void> {
       }
       cash = BigInt(msg.capital.lamports);
       maxOpen = msg.caps.max_open_positions;
-      maxOrdersPerBatch = msg.caps.max_orders_per_batch;
+      maxOrders = msg.caps.max_orders_per_batch;
       maxOrderBps = msg.caps.max_order_bps_of_real_reserve;
-      txFee =
+      feePerTx =
         BigInt(msg.fees.base_fee_lamports) +
         BigInt(msg.fees.priority_fee_lamports);
     } else if (msg.type === "batch") {
-      const orders = onBatch(msg);
+      const orders = decide(msg);
       for (const o of orders) {
-        if (!PUBKEY_RE.test(o.mint)) {
+        if (!MINT_RE.test(o.mint)) {
           console.error(`bad mint in order: ${o.mint}`);
           process.exit(1);
         }
